@@ -4,6 +4,8 @@ Bounded-memory xlsx streaming for Node.js, with **automatic splitting into parts
 
 > The pain it targets: importing/exporting millions of rows without OOM, and without a human manually cutting one big file into fixed-size chunks and importing them one by one.
 
+> PHP port: [`sheetfold-php`](https://github.com/longkedev/sheetfold-php) — same bounded-memory streaming and the same `sheetfold/1` manifest; part sets written by either runtime can be imported by the other.
+
 ```js
 import { writeChunks, importSet } from 'sheetfold';
 
