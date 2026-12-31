@@ -9,8 +9,8 @@
 import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { scanZip } from './zip.js';
-import { decodeXml, getAttr, columnIndex } from './xml.js';
+import { scanZip, readZipEntryText } from './zip.js';
+import { decodeXml, decodeText, getAttr, columnIndex } from './xml.js';
 import { SharedStringsTable } from './sst.js';
 import { AsyncQueue } from './queue.js';
 import { detectFormat, isSupportedFormat, unsupportedFormatMessage } from './sniff.js';
@@ -85,17 +85,98 @@ function parseRelationships(xml) {
   let match;
   while ((match = re.exec(xml)) !== null) {
     const id = getAttr(match[1], 'Id');
-    const target = getAttr(match[1], 'Target');
-    if (id && target) rels.set(id, target);
+    if (!id) continue;
+    rels.set(id, {
+      target: getAttr(match[1], 'Target') ?? '',
+      type: getAttr(match[1], 'Type') ?? '',
+    });
   }
   return rels;
 }
 
-function resolveTarget(target) {
-  if (target.startsWith('/')) return target.slice(1);
-  if (target.startsWith('xl/')) return target;
-  return `xl/${target.replace(/^\.\//, '')}`;
+function resolveTarget(target, baseDir = 'xl') {
+  const t = target.replace(/\\/g, '/');
+  if (t.startsWith('/')) return t.replace(/^\/+/, '');
+  if (baseDir === '.' || baseDir === '') return t;
+  if (t.startsWith(`${baseDir}/`)) return t;
+  if (t.startsWith('xl/')) return t;
+  return `${baseDir}/${t.replace(/^\.\//, '')}`;
 }
+
+const WORKBOOK_PART_RE = /(^|\/)workbook[^/]*\.xml(\.rels)?$/i;
+
+/** Decide which collected parts are the workbook and its rels (handles renamed / root paths). */
+function resolveParts(collected) {
+  let workbookPath = null;
+  const rootRels = collected.get('_rels/.rels') || '';
+  for (const rel of parseRelationships(rootRels).values()) {
+    if (rel.type.toLowerCase().endsWith('/officedocument') && rel.target) {
+      const candidate = rel.target.replace(/\\/g, '/').replace(/^\/+/, '');
+      if (candidate.toLowerCase().endsWith('.xml')) workbookPath = candidate;
+      break;
+    }
+  }
+  if (!workbookPath) {
+    if (collected.has('xl/workbook.xml')) workbookPath = 'xl/workbook.xml';
+    else if (collected.has('workbook.xml')) workbookPath = 'workbook.xml';
+    else workbookPath = 'xl/workbook.xml';
+  }
+  const slash = workbookPath.lastIndexOf('/');
+  const dir = slash === -1 ? '.' : workbookPath.slice(0, slash);
+  const base = workbookPath.slice(slash + 1);
+  const relsPath = `${dir === '.' ? '' : `${dir}/`}_rels/${base}.rels`;
+  return { workbookPath, relsPath, dir };
+}
+
+/**
+ * Single pass over the zip collecting the small package parts (root rels, workbook, workbook
+ * rels) plus streaming sharedStrings chunks to `onSstChunk`. Conventional files cost no extra
+ * pass: the filter accepts both the standard xl/workbook.xml layout and any workbook*.xml name
+ * so the officeDocument relationship can be followed afterwards.
+ */
+async function scanSmallParts(path, onSstChunk) {
+  const collected = new Map();
+  await scanZip(
+    path,
+    (name, chunk, final) => {
+      if (SHARED_STRINGS_RE.test(name)) {
+        if (onSstChunk) onSstChunk(chunk);
+        return;
+      }
+      collected.set(name, (collected.get(name) ?? '') + decoder.decode(chunk, { stream: !final }));
+    },
+    {
+      only: (name) => name === '_rels/.rels' || SHARED_STRINGS_RE.test(name) || WORKBOOK_PART_RE.test(name),
+    },
+  );
+  const resolved = resolveParts(collected);
+  // exotic part names (not matching workbook*.xml) are fetched in a targeted second pass
+  let workbookXml = collected.get(resolved.workbookPath);
+  if (workbookXml === undefined) workbookXml = await readZipEntryText(path, resolved.workbookPath);
+  let relsXml = collected.get(resolved.relsPath);
+  if (relsXml === undefined) relsXml = await readZipEntryText(path, resolved.relsPath);
+  return { ...resolved, workbookXml, relsXml };
+}
+
+function buildSheets(workbookXml, relsXml, dir) {
+  const sheets = parseWorkbookSheets(workbookXml);
+  const rels = parseRelationships(relsXml);
+  const prefix = dir === '.' ? '' : `${dir}/`;
+  return sheets.map((sheet, index) => {
+    const rel = sheet.rId ? rels.get(sheet.rId) : undefined;
+    const relType = (rel && rel.type ? rel.type : '').toLowerCase();
+    let type = 'worksheet';
+    if (relType.endsWith('/chartsheet')) type = 'chartsheet';
+    else if (relType.endsWith('/dialogsheet')) type = 'dialogsheet';
+    else if (relType.endsWith('/macrosheet') || relType.endsWith('/intlmacrosheet')) type = 'macrosheet';
+    const entry = rel && rel.target
+      ? resolveTarget(rel.target, dir)
+      : `${prefix}worksheets/sheet${index + 1}.xml`;
+    return { name: sheet.name, entry, type };
+  });
+}
+
+const SHARED_STRINGS_RE = /(^|\/)sharedstrings\.xml$/i;
 
 function extractInlineString(inner) {
   let body = inner;
@@ -103,16 +184,34 @@ function extractInlineString(inner) {
   let out = '';
   const re = /<t\b[^>]*>([\s\S]*?)<\/t>/g;
   let match;
-  while ((match = re.exec(body)) !== null) out += decodeXml(match[1]);
+  while ((match = re.exec(body)) !== null) out += decodeText(match[1]);
   return out;
 }
 
+function round10(x) {
+  return Math.round(x * 1e10) / 1e10;
+}
+
+/** ISO 8601 date/time cell (t="d") -> Excel serial number in the workbook's date system. */
+function isoDateToSerial(raw, date1904) {
+  const trimmed = raw.trim();
+  if (/^\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(trimmed)) {
+    const parts = trimmed.split(':').map(Number);
+    return round10((parts[0] * 3600 + parts[1] * 60 + (parts[2] ?? 0)) / 86400);
+  }
+  const iso = trimmed.endsWith('Z') || /[+-]\d{2}:?\d{2}$/.test(trimmed) ? trimmed : `${trimmed}Z`;
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return raw;
+  return round10(ms / 86400000 + (date1904 ? 24107 : 25569));
+}
+
 class RowParser {
-  constructor({ sst, emit }) {
+  constructor({ sst, emit, date1904 = false }) {
     this.sst = sst;
     this.emit = emit;
     this.buf = '';
     this.rowCounter = 0;
+    this.date1904 = date1904;
   }
 
   pushText(text) {
@@ -158,8 +257,9 @@ class RowParser {
         } else {
           const v = /<v>([\s\S]*?)<\/v>/.exec(inner);
           if (!v) continue; // empty cell / formula without cached value
-          const raw = decodeXml(v[1]);
+          const raw = decodeText(v[1]);
           if (type === 's') value = this.sst.get(Number(raw));
+          else if (type === 'd') value = isoDateToSerial(raw, this.date1904);
           else if (type === 'b') value = raw === '1' || raw === 'true';
           else if (type === 'e') value = raw;
           else if (type === 'str') value = raw;
@@ -183,22 +283,10 @@ class RowParser {
 export async function listSheets(input) {
   const { path, cleanup } = await materialize(input);
   try {
-    const parts = { workbook: '', rels: '' };
-    await scanZip(
-      path,
-      (name, chunk, final) => {
-        const text = decoder.decode(chunk, { stream: !final });
-        if (name === 'xl/workbook.xml') parts.workbook += text;
-        else if (name === 'xl/_rels/workbook.xml.rels') parts.rels += text;
-      },
-      { only: (name) => name === 'xl/workbook.xml' || name === 'xl/_rels/workbook.xml.rels' },
-    );
-    const sheets = parseWorkbookSheets(parts.workbook);
-    const rels = parseRelationships(parts.rels);
-    return sheets.map((sheet, index) => ({
-      name: sheet.name,
-      entry: (sheet.rId && rels.get(sheet.rId) && resolveTarget(rels.get(sheet.rId))) || `xl/worksheets/sheet${index + 1}.xml`,
-    }));
+    const { workbookXml, relsXml, dir } = await scanSmallParts(path, null);
+    return buildSheets(workbookXml, relsXml, dir)
+      .filter((sheet) => sheet.type === 'worksheet')
+      .map((sheet) => ({ name: sheet.name, entry: sheet.entry }));
   } finally {
     cleanup();
   }
@@ -232,40 +320,33 @@ export async function* readRows(input, options = {}) {
 
   try {
     // ---- pass 1: workbook metadata + shared strings ----
-    const meta = { workbook: '', rels: '', sst: new SharedStringsTable({ memoryLimitStrings, memoryLimitBytes }) };
+    const meta = { sst: new SharedStringsTable({ memoryLimitStrings, memoryLimitBytes }) };
     sst = meta.sst;
-    await scanZip(
-      path,
-      (name, chunk, final) => {
-        if (name === 'xl/sharedStrings.xml') meta.sst.push(chunk);
-        else meta[name === 'xl/workbook.xml' ? 'workbook' : 'rels'] += decoder.decode(chunk, { stream: !final });
-      },
-      { only: (name) => name === 'xl/workbook.xml' || name === 'xl/_rels/workbook.xml.rels' || name === 'xl/sharedStrings.xml' },
-    );
+    const { workbookXml, relsXml, dir } = await scanSmallParts(path, (chunk) => meta.sst.push(chunk));
     meta.sst.finish();
+    const date1904 = /<workbookPr\b[^>]*\bdate1904="(?:1|true)"/i.test(workbookXml);
 
     // ---- resolve the worksheet entry ----
-    const sheets = parseWorkbookSheets(meta.workbook);
-    const rels = parseRelationships(meta.rels);
+    const allSheets = buildSheets(workbookXml, relsXml, dir);
+    const worksheets = allSheets.filter((s) => s.type === 'worksheet');
     let entry;
     if (typeof sheet === 'number') {
-      const ordered = sheets.map((s, i) => ({
-        name: s.name,
-        entry: (s.rId && rels.get(s.rId) && resolveTarget(rels.get(s.rId))) || `xl/worksheets/sheet${i + 1}.xml`,
-      }));
-      const picked = ordered[sheet];
-      if (!picked) throw new Error(`sheetfold: sheet index ${sheet} out of range (workbook has ${ordered.length} sheets)`);
+      const picked = worksheets[sheet];
+      if (!picked) throw new Error(`sheetfold: sheet index ${sheet} out of range (workbook has ${worksheets.length} worksheets)`);
       entry = picked.entry;
     } else {
-      const found = sheets.find((s) => s.name === sheet);
-      if (!found) throw new Error(`sheetfold: sheet "${sheet}" not found (available: ${sheets.map((s) => s.name).join(', ')})`);
-      entry = rels.get(found.rId);
-      entry = entry ? resolveTarget(entry) : 'xl/worksheets/sheet1.xml';
+      const found = worksheets.find((s) => s.name === sheet);
+      if (!found) {
+        const other = allSheets.find((s) => s.name === sheet);
+        if (other) throw new Error(`sheetfold: sheet "${sheet}" is a ${other.type}, not a worksheet (it has no cells)`);
+        throw new Error(`sheetfold: sheet "${sheet}" not found (available: ${worksheets.map((s) => s.name).join(', ')})`);
+      }
+      entry = found.entry;
     }
 
     // ---- pass 2: stream the worksheet ----
     const queue = new AsyncQueue(highWater);
-    const parser = new RowParser({ sst: meta.sst, emit: (row) => queue.push(row) });
+    const parser = new RowParser({ sst: meta.sst, emit: (row) => queue.push(row), date1904 });
     const textDecoder = new TextDecoder();
     let pendingTexts = [];
     const SLICE = 1 << 13;

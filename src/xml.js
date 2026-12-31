@@ -15,6 +15,25 @@ export function decodeXml(input) {
   });
 }
 
+/**
+ * Decode raw XML character data: entity references are decoded, `<![CDATA[...]]>`
+ * wrappers are unwrapped (their payload is literal text and must not be decoded again).
+ */
+export function decodeText(raw) {
+  if (raw.indexOf('<![CDATA[') === -1) return decodeXml(raw);
+  let out = '';
+  let pos = 0;
+  while (true) {
+    const start = raw.indexOf('<![CDATA[', pos);
+    if (start === -1) return out + decodeXml(raw.slice(pos));
+    out += decodeXml(raw.slice(pos, start));
+    const end = raw.indexOf(']]>', start + 9);
+    if (end === -1) return out + raw.slice(start + 9);
+    out += raw.slice(start + 9, end);
+    pos = end + 3;
+  }
+}
+
 export function escapeXml(value) {
   return String(value)
     .replace(/[&<>]/g, (ch) => (ch === '&' ? '&amp;' : ch === '<' ? '&lt;' : '&gt;'))

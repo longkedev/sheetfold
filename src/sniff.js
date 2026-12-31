@@ -6,6 +6,7 @@
 // "sheet index 0 out of range (workbook has 0 sheets)".
 
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
+import { inflateRawSync } from 'node:zlib';
 
 const OLE2 = Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
 const EOCD_SIG = 0x06054b50; // PK\x05\x06
@@ -17,8 +18,8 @@ function readAt(fd, position, length) {
   return read === length ? buf : buf.subarray(0, read);
 }
 
-/** Entry names from the zip central directory; no decompression involved. */
-function zipEntryNames(fd, size) {
+/** Central directory entries: name + location, no decompression involved. */
+function zipEntries(fd, size) {
   const tailLen = Math.min(size, 65_560);
   const tail = readAt(fd, size - tailLen, tailLen);
   let eocd = -1;
@@ -35,16 +36,69 @@ function zipEntryNames(fd, size) {
     return null; // zip64 or absurd directory: caller falls back to "zip"
   }
   const cd = readAt(fd, cdOffset, cdSize);
-  const names = [];
+  const entries = [];
   let p = 0;
   while (p + 46 <= cd.length && cd.readUInt32LE(p) === CDFH_SIG) {
     const nameLen = cd.readUInt16LE(p + 28);
     const extraLen = cd.readUInt16LE(p + 30);
     const commentLen = cd.readUInt16LE(p + 32);
-    names.push(cd.toString('utf8', p + 46, p + 46 + nameLen));
+    entries.push({
+      name: cd.toString('utf8', p + 46, p + 46 + nameLen),
+      method: cd.readUInt16LE(p + 10),
+      compSize: cd.readUInt32LE(p + 20),
+      offset: cd.readUInt32LE(p + 42),
+    });
     p += 46 + nameLen + extraLen + commentLen;
   }
-  return names;
+  return entries;
+}
+
+/** Inflate one small entry from the central directory (used for `_rels/.rels`). */
+function readZipEntry(fd, entry) {
+  const lh = readAt(fd, entry.offset, 30);
+  if (lh.length < 30 || lh.readUInt32LE(0) !== 0x04034b50) return null;
+  const nameLen = lh.readUInt16LE(26);
+  const extraLen = lh.readUInt16LE(28);
+  const data = readAt(fd, entry.offset + 30 + nameLen + extraLen, entry.compSize);
+  try {
+    if (entry.method === 0) return data;
+    if (entry.method === 8) return inflateRawSync(data);
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Zip archives that are not the conventional layout: follow the package-level
+ * officeDocument relationship to see whether a workbook (.xml / .bin) is inside,
+ * whatever its name or directory.
+ */
+function classifyZipPackage(fd, entries) {
+  const rootRels = entries.find((e) => e.name === '_rels/.rels');
+  if (!rootRels) return 'zip';
+  const buf = readZipEntry(fd, rootRels);
+  if (!buf) return 'zip';
+  const xml = buf.toString('utf8');
+  const re = /<Relationship\b([^>]*?)\/?>/g;
+  let match;
+  let target = null;
+  while ((match = re.exec(xml)) !== null) {
+    const attrs = match[1];
+    const type = /\bType="([^"]*)"/.exec(attrs)?.[1] ?? '';
+    const tg = /\bTarget="([^"]*)"/.exec(attrs)?.[1];
+    if (tg && type.toLowerCase().endsWith('/officedocument')) {
+      target = tg.replace(/\\/g, '/').replace(/^\/+/, '');
+      break;
+    }
+  }
+  if (!target) return 'zip';
+  const lower = target.toLowerCase();
+  if (lower.endsWith('.bin')) return 'xlsb';
+  if (lower.endsWith('.xml')) {
+    return entries.some((e) => e.name.endsWith('vbaProject.bin')) ? 'xlsm' : 'xlsx';
+  }
+  return 'zip';
 }
 
 function classifyZip(names) {
@@ -112,7 +166,12 @@ export function detectFormat(filePath) {
     if (head.length >= 8 && head.subarray(0, 8).equals(OLE2)) return classifyOle2(fd, size);
     if (head.length >= 4 && head[0] === 0x50 && head[1] === 0x4b) {
       // PK\x03\x04 (local header), PK\x05\x06 (empty archive), PK\x07\x08 (spanned)
-      return classifyZip(zipEntryNames(fd, size));
+      const entries = zipEntries(fd, size);
+      const cls = classifyZip(entries ? entries.map((e) => e.name) : null);
+      if (cls === 'zip' && entries && entries.some((e) => e.name === '_rels/.rels')) {
+        return classifyZipPackage(fd, entries);
+      }
+      return cls;
     }
     if (head.includes(0)) return 'binary';
     return classifyText(head);

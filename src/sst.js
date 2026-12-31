@@ -8,7 +8,7 @@
 import { closeSync, mkdtempSync, openSync, readSync, rmSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { decodeXml } from './xml.js';
+import { decodeText } from './xml.js';
 
 const decoder = new TextDecoder();
 
@@ -20,7 +20,7 @@ function extractSharedStringText(fragment) {
   let out = '';
   const re = /<t\b[^>]*>([\s\S]*?)<\/t>/g;
   let match;
-  while ((match = re.exec(body)) !== null) out += decodeXml(match[1]);
+  while ((match = re.exec(body)) !== null) out += decodeText(match[1]);
   return out;
 }
 
