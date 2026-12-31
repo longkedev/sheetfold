@@ -1,0 +1,44 @@
+{
+  "name": "sheetfold",
+  "version": "0.1.0",
+  "description": "Bounded-memory xlsx streaming reader/writer with automatic part splitting (files & sheets), manifest, and row-level error receipts.",
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "bin": {
+    "sheetfold": "./bin/sheetfold.js"
+  },
+  "files": [
+    "src",
+    "bin",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "bench": "node bench/bench.js"
+  },
+  "keywords": [
+    "xlsx",
+    "excel",
+    "streaming",
+    "import",
+    "split",
+    "memory",
+    "exceljs",
+    "sheetjs",
+    "ooxml"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "fflate": "^0.8.2"
+  },
+  "devDependencies": {
+    "exceljs": "^4.4.0"
+  }
+}
