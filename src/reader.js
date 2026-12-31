@@ -13,14 +13,26 @@ import { scanZip } from './zip.js';
 import { decodeXml, getAttr, columnIndex } from './xml.js';
 import { SharedStringsTable } from './sst.js';
 import { AsyncQueue } from './queue.js';
+import { detectFormat, isSupportedFormat, unsupportedFormatMessage } from './sniff.js';
 
 const decoder = new TextDecoder();
 const MAX_ROWS_PER_SHEET = 1_048_576;
+
+/** Reject non-xlsx input with a message that says what the file really is and how to fix it. */
+function assertSupported(path) {
+  const format = detectFormat(path);
+  if (isSupportedFormat(format)) return;
+  const err = new Error(`sheetfold: ${unsupportedFormatMessage(path, format)}`);
+  err.code = 'ERR_UNSUPPORTED_FORMAT';
+  err.format = format;
+  throw err;
+}
 
 /** Turn a path / Buffer / Blob / stream into a file path we can re-read. */
 export async function materialize(input) {
   if (typeof input === 'string') {
     readFileSync(input, { flag: 'r' }); // fail early with a clear error
+    assertSupported(input);
     return { path: input, cleanup: () => {} };
   }
   const tmpDir = mkdtempSync(join(tmpdir(), 'sheetfold-input-'));
@@ -45,6 +57,12 @@ export async function materialize(input) {
     throw err;
   }
   closeSync(fd);
+  try {
+    assertSupported(path);
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
   return { path, cleanup };
 }
 

@@ -49,9 +49,21 @@ Heap stays flat (~20 MB) regardless of row count. RSS is higher than heap becaus
 
 `unzip -t` passes on generated parts, and the files load in ExcelJS (independent implementation) — see `test/roundtrip.test.js`.
 
+## Formats: what is read, what is refused, and why
+
+| Input | Behaviour |
+|---|---|
+| `.xlsx` / `.xlsm` | **Read.** Both are the same OOXML zip (`xl/workbook.xml` + worksheets); `.xlsm` macro parts are simply ignored. |
+| `.xls` (Excel 97-2003, BIFF8) | **Refused** with `ERR_UNSUPPORTED_FORMAT`. Different binary container (OLE2 + BIFF records) and capped at **65,536 rows × 256 columns** — it cannot hold the data this library exists for. Convert once: `soffice --headless --convert-to xlsx`. |
+| `.xlsb` | **Refused.** OOXML zip, but worksheets are binary BIFF12 records, not XML. |
+| `.ods` | **Refused (not yet).** Zip + `content.xml`; a streaming reader would fit the existing row parser, but demand is thin. Convert with `soffice --convert-to xlsx`. |
+| HTML / RTF / XML / CSV / TSV renamed to `.xls` | **Detected and refused** with the real format in the message. These are the classic exports of old ERP/BI systems. CSV/TSV should go through `parseCsv` or `sheetfold split`. |
+
+The format is detected from magic bytes (and the zip central directory), never from the extension, so a mislabelled file produces an actionable error instead of an empty result. `detectFormat(path)` is exported for callers that want to branch on it.
+
 ## Honest limitations (v0.1)
 
-- **`.xlsx` only** — no `.xls`, `.xlsb`, `.ods`.
+- **`.xlsx` / `.xlsm` only** — `.xls`, `.xlsb`, `.ods` are detected and rejected with a conversion hint (see above).
 - **Values only** — no styles, charts, images, merged cells, formula preservation. Dates are read back as serial numbers; dates written by `writeChunks` are serial numbers with a date format applied.
 - **Strings are truncated at 32,767 chars** (Excel's cell limit).
 - **Splitting is per sheet part**, not per Excel's 1,048,576-row hard limit aware; `rowsPerSheet` default is 500k which stays under it. Set `rowsPerSheet` ≤ 1,048,576.
